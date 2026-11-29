@@ -381,13 +381,85 @@ def random_delay(min_sec=0.5, max_sec=2.0):
     time.sleep(random.uniform(min_sec, max_sec))
 
 
+# Set an input's value the way a framework-aware page expects: native setter
+# plus input/change events, so listeners see it as user input.
+_SET_INPUT_VALUE_JS = """
+const [el, value] = arguments;
+const proto = Object.getPrototypeOf(el);
+Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, value);
+el.dispatchEvent(new Event('input', {bubbles: true}));
+el.dispatchEvent(new Event('change', {bubbles: true}));
+"""
+
+
 def human_type(element, text, debug=False):
-    """Type text with short per-keystroke delays to appear human without wasting time."""
+    """Type text with short per-keystroke delays to appear human without wasting time.
+
+    On Windows, ChromeDriver maps characters through the active OS keyboard
+    layout, so a non-English layout (e.g. Hebrew) turns '.' into 'ץ'. After
+    typing, verify the field and set the exact value via JS if it came out wrong.
+    """
     for char in text:
         element.send_keys(char)
-        time.sleep(random.uniform(0.02, 0.06))
+        time.sleep(random.uniform(0.01, 0.03))
+    if text and element.get_property("value") != text:
+        # Never print the value: this also handles the password field.
+        print("Typed text didn't match (keyboard layout?) - setting field directly")
+        element.parent.execute_script(_SET_INPUT_VALUE_JS, element, text)
     if debug:
         print("Filled field")
+
+
+CAPTCHA_TIMEOUT_SEC = 180
+_RECAPTCHA_ANCHOR = 'iframe[src*="recaptcha/api2/anchor"]'
+
+
+def click_recaptcha_checkbox(driver, debug=False):
+    """Tick the visible reCAPTCHA "I'm not a robot" box so the user doesn't have to.
+
+    Returns True if the checkbox was clicked. Google may still show an image
+    challenge, which the user solves in the browser window.
+    """
+    try:
+        frames = [f for f in driver.find_elements(By.CSS_SELECTOR, _RECAPTCHA_ANCHOR)]
+        frame = next((f for f in frames if f.is_displayed()), None)
+        if frame is None:
+            return False
+        driver.switch_to.frame(frame)
+        try:
+            WebDriverWait(driver, 5).until(
+                EC.element_to_be_clickable((By.ID, "recaptcha-anchor"))
+            ).click()
+        finally:
+            driver.switch_to.default_content()
+        if debug:
+            print("Clicked reCAPTCHA checkbox")
+        return True
+    except (TimeoutException, WebDriverException) as e:
+        if debug:
+            print(f"Could not click reCAPTCHA checkbox: {e}")
+        return False
+
+
+def wait_for_recaptcha_solved(driver, timeout_sec, poll_sec=0.5):
+    """Poll until any reCAPTCHA response token is filled in (i.e. solved).
+
+    Replaces "press ENTER when done": the script continues the moment the
+    checkbox turns green. Returns False on timeout.
+    """
+    script = (
+        "return Array.from(document.querySelectorAll("
+        "'textarea[name=\"g-recaptcha-response\"]'))"
+        ".some(t => t.value.length > 0);"
+    )
+    for _ in range(int(timeout_sec / poll_sec)):
+        try:
+            if driver.execute_script(script) is True:
+                return True
+        except WebDriverException:
+            pass
+        time.sleep(poll_sec)
+    return False
 
 
 def is_first_run(user_data_dir):
@@ -626,6 +698,8 @@ def spin_wheel(headless=True, debug=False):
     # Path to store persistent browser session
     user_data_dir = get_session_dir()
     user_data_dir.mkdir(parents=True, exist_ok=True)
+    # No cookies yet → certainly logged out; go straight to /login (saves a page load).
+    fresh_session = is_first_run(user_data_dir)
 
     # Configure undetected Chrome options
     options = uc.ChromeOptions()
@@ -661,11 +735,13 @@ def spin_wheel(headless=True, debug=False):
     driver.set_window_size(1920, 1080)
 
     try:
-        # Navigate to IndieGala homepage first (more natural)
-        if debug:
-            print("Navigating to IndieGala...")
-        driver.get("https://www.indiegala.com/")
-        random_delay(2, 4)  # Human-like delay
+        # Navigate to IndieGala homepage first (more natural). A fresh profile has
+        # no session to check, so skip straight to the login page.
+        if not fresh_session:
+            if debug:
+                print("Navigating to IndieGala...")
+            driver.get("https://www.indiegala.com/")
+            random_delay(1, 2)  # Human-like delay
 
         # Check if we're already logged in
         try:
@@ -685,7 +761,7 @@ def spin_wheel(headless=True, debug=False):
                 if debug:
                     print("Navigating to login page...")
                 driver.get("https://www.indiegala.com/login")
-                random_delay(2, 3)
+                random_delay(0.5, 1)
 
                 # Dismiss any popups quickly; only sleep if something was actually dismissed
                 cookie_dismissed = try_dismiss(
@@ -733,12 +809,12 @@ def spin_wheel(headless=True, debug=False):
                     login_tab = driver.find_element(
                         By.XPATH, "//a[contains(text(), 'LOGIN') or @href='#login']"
                     )
-                    if login_tab:
-                        random_delay(0.5, 1)  # Human delay before clicking tab
+                    # The XPath also matches hidden nav links; only click a visible tab.
+                    if login_tab.is_displayed():
                         driver.execute_script("arguments[0].click();", login_tab)
                         if debug:
                             print("Clicked LOGIN tab")
-                        random_delay(0.5, 1)
+                        random_delay(0.2, 0.4)
                 except NoSuchElementException:
                     if debug:
                         print("LOGIN tab not found or already selected")
@@ -755,6 +831,7 @@ def spin_wheel(headless=True, debug=False):
 
                 # Try multiple selectors for the email field - specifically for login form
                 email_selectors = [
+                    (By.CSS_SELECTOR, "input.login-form-email"),
                     (By.CSS_SELECTOR, ".login-form-login-email"),
                     (By.CSS_SELECTOR, "input.login-form-login-email"),
                     (By.CSS_SELECTOR, '#login input[type="text"]'),
@@ -770,26 +847,26 @@ def spin_wheel(headless=True, debug=False):
                     (By.CSS_SELECTOR, 'input[type="email"]'),
                 ]
 
-                email_input = None
-                for selector_type, selector_value in email_selectors:
-                    try:
-                        element = wait.until(
-                            EC.presence_of_element_located(
-                                (selector_type, selector_value)
-                            )
-                        )
-                        # Make sure the element is visible/interactable
+                # Poll all selectors together in one wait. Waiting on each selector in
+                # turn cost the full timeout per miss (10s each) before the right one.
+                def _first_visible_email(drv):
+                    for selector_type, selector_value in email_selectors:
+                        try:
+                            element = drv.find_element(selector_type, selector_value)
+                        except NoSuchElementException:
+                            continue
                         if element.is_displayed():
-                            email_input = element
                             if debug:
                                 print(
                                     f"Found visible email field with selector: {selector_value}"
                                 )
-                            break
-                        elif debug:
-                            print(f"Found but not visible: {selector_value}")
-                    except TimeoutException:
-                        continue
+                            return element
+                    return False
+
+                try:
+                    email_input = wait.until(_first_visible_email)
+                except TimeoutException:
+                    email_input = None
 
                 if not email_input:
                     driver.save_screenshot("debug_no_email_field.png")
@@ -800,6 +877,7 @@ def spin_wheel(headless=True, debug=False):
 
                 # Find password field - specifically for login form
                 password_selectors = [
+                    (By.CSS_SELECTOR, "input.login-form-password"),
                     (By.CSS_SELECTOR, ".login-form-login-password"),
                     (By.CSS_SELECTOR, "input.login-form-login-password"),
                     (By.CSS_SELECTOR, '#login input[type="password"]'),
@@ -838,14 +916,12 @@ def spin_wheel(headless=True, debug=False):
                     print("Filling in credentials...")
 
                 email_input.click()
-                random_delay(0.1, 0.3)
                 human_type(email_input, email, debug)
-                random_delay(0.2, 0.4)
+                random_delay(0.1, 0.2)
 
                 password_input.click()
-                random_delay(0.1, 0.2)
                 human_type(password_input, password, debug)
-                random_delay(0.3, 0.6)
+                random_delay(0.1, 0.2)
 
                 if debug:
                     print("Checking for CAPTCHA...")
@@ -854,7 +930,15 @@ def spin_wheel(headless=True, debug=False):
                     recaptcha = driver.find_element(
                         By.CSS_SELECTOR, '.g-recaptcha, iframe[src*="recaptcha"]'
                     )
-                    if recaptcha.is_displayed():
+                    # The page carries several widgets (login, register, reset);
+                    # the first DOM match may be a hidden one, so also check
+                    # every anchor frame for a visible one.
+                    if recaptcha.is_displayed() or any(
+                        f.is_displayed()
+                        for f in driver.find_elements(
+                            By.CSS_SELECTOR, _RECAPTCHA_ANCHOR
+                        )
+                    ):
                         if headless:
                             driver.save_screenshot("debug_captcha_headless.png")
                             session = get_session_dir()
@@ -870,124 +954,149 @@ def spin_wheel(headless=True, debug=False):
                             "CAPTCHA DETECTED - Please solve it in the browser window!"
                         )
                         print("=" * 70)
-                        if sys.stdin.isatty():
-                            input("Press ENTER after you've solved the CAPTCHA...")
+                        click_recaptcha_checkbox(driver, debug)
+                        print(
+                            "Ticked 'I'm not a robot'. If an image challenge appears, "
+                            "solve it; the script continues automatically."
+                        )
+                        print("=" * 70)
+                        if wait_for_recaptcha_solved(driver, CAPTCHA_TIMEOUT_SEC):
+                            if debug:
+                                print("CAPTCHA solved")
                         else:
-                            print("Non-interactive: waiting 90 seconds...")
-                            time.sleep(90)
-                        random_delay(0.3, 0.6)
+                            print(
+                                f"CAPTCHA not solved within {CAPTCHA_TIMEOUT_SEC}s; "
+                                "trying to submit anyway."
+                            )
                         if debug:
                             print("Continuing after CAPTCHA...")
                 except NoSuchElementException:
                     if debug:
                         print("No CAPTCHA detected")
 
-                # Find and click submit button
-                submit_selectors = [
-                    (By.CSS_SELECTOR, ".login-form-submit-btn"),
-                    (By.CSS_SELECTOR, "button.login-form-submit-btn"),
-                    (By.CSS_SELECTOR, ".login-btn"),
-                    (By.XPATH, "//button[contains(@class, 'login-form-submit-btn')]"),
-                    (By.XPATH, "//button[contains(text(), 'LOGIN')]"),
-                    (By.CSS_SELECTOR, 'button[type="submit"]'),
-                    (By.XPATH, "//button[@type='submit']"),
-                    (By.XPATH, "//input[@type='submit']"),
-                ]
-
-                submit_btn = None
-                for selector_type, selector_value in submit_selectors:
-                    try:
-                        element = driver.find_element(selector_type, selector_value)
-                        if element.is_displayed():
-                            submit_btn = element
-                            if debug:
-                                print(
-                                    f"Found visible submit button with selector: {selector_value}"
-                                )
-                            break
-                        elif debug:
-                            print(f"Found but not visible: {selector_value}")
-                    except NoSuchElementException:
-                        continue
-
-                if not submit_btn:
-                    driver.save_screenshot("debug_no_submit_button.png")
-                    print(
-                        "ERROR: Could not find submit button. Screenshot saved to debug_no_submit_button.png"
-                    )
-                    return EXIT_ERROR
-
-                if debug:
-                    print("Submitting login form...")
-
-                # Human delay before clicking submit
-                random_delay(0.5, 1.0)
-                submit_btn.click()
-
-                # Wait for login to process
-                if debug:
-                    print("Waiting for login to complete...")
-                random_delay(3, 5)
-
-                # Check if there's an error message
+                # The CAPTCHA solve (or the user clicking LOGIN) may have already
+                # submitted the form; if so there's no submit button left to click.
+                already_logged_in = False
                 try:
-                    error_msg = driver.find_element(
-                        By.CSS_SELECTOR,
-                        '.alert-danger, .error-message, [class*="error"]',
-                    )
-                    if error_msg.is_displayed():
-                        print(f"Login error: {error_msg.text}")
+                    driver.find_element(By.CSS_SELECTOR, 'a[href="/profile"]')
+                    already_logged_in = True
+                    if debug:
+                        print("Already logged in after CAPTCHA - skipping submit")
                 except NoSuchElementException:
                     pass
 
-                # Verify login succeeded - wait up to 10 seconds
-                login_wait = WebDriverWait(driver, 10)
-                try:
-                    # Try multiple ways to verify login
-                    login_success = False
+                if not already_logged_in:
+                    # Find and click submit button
+                    submit_selectors = [
+                        (By.CSS_SELECTOR, ".login-form-submit-btn"),
+                        (By.CSS_SELECTOR, "button.login-form-submit-btn"),
+                        (By.CSS_SELECTOR, ".login-btn"),
+                        (
+                            By.XPATH,
+                            "//button[contains(@class, 'login-form-submit-btn')]",
+                        ),
+                        (By.XPATH, "//button[contains(text(), 'LOGIN')]"),
+                        (By.CSS_SELECTOR, 'button[type="submit"]'),
+                        (By.XPATH, "//button[@type='submit']"),
+                        (By.XPATH, "//input[@type='submit']"),
+                    ]
 
-                    # Check if we're redirected away from login page
-                    if "/login" not in driver.current_url:
-                        login_success = True
-                        if debug:
-                            print(f"Redirected to: {driver.current_url}")
+                    submit_btn = None
+                    for selector_type, selector_value in submit_selectors:
+                        try:
+                            element = driver.find_element(selector_type, selector_value)
+                            if element.is_displayed():
+                                submit_btn = element
+                                if debug:
+                                    print(
+                                        f"Found visible submit button with selector: {selector_value}"
+                                    )
+                                break
+                            elif debug:
+                                print(f"Found but not visible: {selector_value}")
+                        except NoSuchElementException:
+                            continue
 
-                    # Check for profile link
-                    try:
-                        login_wait.until(
-                            EC.presence_of_element_located(
-                                (By.CSS_SELECTOR, 'a[href="/profile"]')
-                            )
-                        )
-                        login_success = True
-                    except TimeoutException:
-                        pass
-
-                    # Check if login form disappeared
-                    try:
-                        driver.find_element(By.CSS_SELECTOR, ".login-form-submit-btn")
-                        # Still on login page
-                        if "/login" in driver.current_url:
-                            login_success = False
-                    except NoSuchElementException:
-                        # Login form gone, probably logged in
-                        login_success = True
-
-                    if login_success:
-                        if debug:
-                            print("Login successful!")
-                    else:
-                        driver.save_screenshot("debug_login_failed.png")
+                    if not submit_btn:
+                        driver.save_screenshot("debug_no_submit_button.png")
                         print(
-                            "ERROR: Login failed. Check your credentials or solve CAPTCHA. Screenshot saved to debug_login_failed.png"
+                            "ERROR: Could not find submit button. Screenshot saved to debug_no_submit_button.png"
                         )
                         return EXIT_ERROR
 
-                except WebDriverException as e:
-                    driver.save_screenshot("debug_login_exception.png")
-                    print(f"ERROR during login verification: {e}")
-                    print("Screenshot saved to debug_login_exception.png")
-                    return EXIT_ERROR
+                    if debug:
+                        print("Submitting login form...")
+
+                    # Human delay before clicking submit
+                    random_delay(0.5, 1.0)
+                    submit_btn.click()
+
+                    # Wait for login to process
+                    if debug:
+                        print("Waiting for login to complete...")
+                    random_delay(3, 5)
+
+                    # Check if there's an error message
+                    try:
+                        error_msg = driver.find_element(
+                            By.CSS_SELECTOR,
+                            '.alert-danger, .error-message, [class*="error"]',
+                        )
+                        if error_msg.is_displayed():
+                            print(f"Login error: {error_msg.text}")
+                    except NoSuchElementException:
+                        pass
+
+                    # Verify login succeeded - wait up to 10 seconds
+                    login_wait = WebDriverWait(driver, 10)
+                    try:
+                        # Try multiple ways to verify login
+                        login_success = False
+
+                        # Check if we're redirected away from login page
+                        if "/login" not in driver.current_url:
+                            login_success = True
+                            if debug:
+                                print(f"Redirected to: {driver.current_url}")
+
+                        # Check for profile link
+                        try:
+                            login_wait.until(
+                                EC.presence_of_element_located(
+                                    (By.CSS_SELECTOR, 'a[href="/profile"]')
+                                )
+                            )
+                            login_success = True
+                        except TimeoutException:
+                            pass
+
+                        # Check if login form disappeared
+                        try:
+                            driver.find_element(
+                                By.CSS_SELECTOR, ".login-form-submit-btn"
+                            )
+                            # Still on login page
+                            if "/login" in driver.current_url:
+                                login_success = False
+                        except NoSuchElementException:
+                            # Login form gone, probably logged in
+                            login_success = True
+
+                        if login_success:
+                            if debug:
+                                print("Login successful!")
+                        else:
+                            driver.save_screenshot("debug_login_failed.png")
+                            print(
+                                "ERROR: Login failed. Check your credentials or solve CAPTCHA. Screenshot saved to debug_login_failed.png"
+                            )
+                            return EXIT_ERROR
+
+                    except WebDriverException as e:
+                        driver.save_screenshot("debug_login_exception.png")
+                        print(f"ERROR during login verification: {e}")
+                        print("Screenshot saved to debug_login_exception.png")
+                        return EXIT_ERROR
 
             except Exception as e:  # noqa: BLE001 — login boundary; screenshot and return
                 driver.save_screenshot("debug_exception.png")

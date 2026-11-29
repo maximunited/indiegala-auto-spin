@@ -51,9 +51,9 @@ On first run the script detects that no session exists and **automatically opens
 **What will happen:**
 1. Browser opens in stealth mode
 2. Script fills in your email and password automatically
-3. **IF CAPTCHA APPEARS** — script pauses and asks you to solve it
-4. Solve the "I'm not a robot" CAPTCHA in the browser window
-5. Press ENTER in the terminal to continue
+3. **IF CAPTCHA APPEARS** — script ticks the "I'm not a robot" box for you
+4. If Google shows an image challenge, solve it in the browser window
+5. The script continues automatically once the CAPTCHA is solved (waits up to 3 minutes)
 6. Script logs in and spins the wheel, printing the prize won
 7. Session is saved — all future runs are fully headless and automated
 

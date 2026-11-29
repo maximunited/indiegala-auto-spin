@@ -254,6 +254,26 @@ class TestHumanType:
         el.send_keys.assert_any_call("a")
         el.send_keys.assert_any_call("b")
 
+    def test_correct_value_no_fallback(self, monkeypatch):
+        monkeypatch.setattr(sw.time, "sleep", lambda *_: None)
+        el = MagicMock()
+        el.get_property.return_value = "a.b"
+        sw.human_type(el, "a.b")
+        el.parent.execute_script.assert_not_called()
+
+    def test_layout_mangled_value_is_fixed_via_js(self, monkeypatch, capsys):
+        # Hebrew layout: '.' typed as 'ץ'
+        monkeypatch.setattr(sw.time, "sleep", lambda *_: None)
+        el = MagicMock()
+        el.get_property.return_value = "me@yahooץcom"
+        sw.human_type(el, "me@yahoo.com")
+        el.parent.execute_script.assert_called_once_with(
+            sw._SET_INPUT_VALUE_JS, el, "me@yahoo.com"
+        )
+        out = capsys.readouterr().out
+        assert "keyboard layout" in out
+        assert "me@yahoo.com" not in out
+
     def test_debug_message(self, monkeypatch, capsys):
         monkeypatch.setattr(sw.time, "sleep", lambda *_: None)
         sw.human_type(MagicMock(), "x", debug=True)

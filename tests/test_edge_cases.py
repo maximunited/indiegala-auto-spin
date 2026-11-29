@@ -436,7 +436,7 @@ class TestLoginNegatives:
         assert "--reset-session" in out
         driver.save_screenshot.assert_any_call("debug_captcha_headless.png")
 
-    def test_captcha_visible_non_tty_sleeps(self, monkeypatch, tmp_path, capsys):
+    def test_captcha_visible_polls_until_timeout(self, monkeypatch, tmp_path, capsys):
         _creds(monkeypatch)
         monkeypatch.setenv("INDIEGALA_SESSION_DIR", str(tmp_path / "session"))
         monkeypatch.setattr(sw, "random_delay", lambda *a, **k: None)
@@ -479,7 +479,9 @@ class TestLoginNegatives:
             wait_cls.return_value.until.return_value = email_el
             code = sw.spin_wheel(headless=False)
 
-        assert 90 in slept
+        # Polls for the solved token instead of a fixed 90s sleep / ENTER prompt.
+        assert 90 not in slept
+        assert slept.count(0.5) == sw.CAPTCHA_TIMEOUT_SEC * 2
         assert code == sw.EXIT_ERROR
         assert "submit button" in capsys.readouterr().out
 
@@ -586,7 +588,11 @@ class TestSpinNegatives:
 
     def test_runtime_exception_returns_error(self, monkeypatch, tmp_path, capsys):
         _creds(monkeypatch)
-        monkeypatch.setenv("INDIEGALA_SESSION_DIR", str(tmp_path / "session"))
+        session = tmp_path / "session"
+        monkeypatch.setenv("INDIEGALA_SESSION_DIR", str(session))
+        # Existing session → homepage is visited (fresh profiles skip it).
+        (session / "Default" / "Network").mkdir(parents=True)
+        (session / "Default" / "Network" / "Cookies").write_bytes(b"")
         _fast(monkeypatch)
         driver = MagicMock()
         driver.get.side_effect = RuntimeError("page dead")
@@ -668,3 +674,37 @@ class TestMainCliEdge:
         )
         sw.main(["--headless", "--debug"])
         assert seen["debug"] is True
+
+
+class TestRecaptchaHelpers:
+    def test_click_checkbox_uses_visible_anchor_frame(self):
+        driver = MagicMock()
+        hidden, visible = MagicMock(), MagicMock()
+        hidden.is_displayed.return_value = False
+        visible.is_displayed.return_value = True
+        driver.find_elements.return_value = [hidden, visible]
+        with patch.object(sw, "WebDriverWait") as wait_cls:
+            assert sw.click_recaptcha_checkbox(driver) is True
+        driver.switch_to.frame.assert_called_once_with(visible)
+        wait_cls.return_value.until.return_value.click.assert_called_once()
+        driver.switch_to.default_content.assert_called_once()
+
+    def test_click_checkbox_no_visible_frame(self):
+        driver = MagicMock()
+        driver.find_elements.return_value = []
+        assert sw.click_recaptcha_checkbox(driver) is False
+        driver.switch_to.frame.assert_not_called()
+
+    def test_wait_solved_returns_as_soon_as_token_present(self, monkeypatch):
+        monkeypatch.setattr(sw.time, "sleep", lambda s: None)
+        driver = MagicMock()
+        driver.execute_script.side_effect = [False, False, True]
+        assert sw.wait_for_recaptcha_solved(driver, 10) is True
+        assert driver.execute_script.call_count == 3
+
+    def test_wait_solved_times_out(self, monkeypatch):
+        monkeypatch.setattr(sw.time, "sleep", lambda s: None)
+        driver = MagicMock()
+        driver.execute_script.return_value = False
+        assert sw.wait_for_recaptcha_solved(driver, 2, poll_sec=0.5) is False
+        assert driver.execute_script.call_count == 4
