@@ -26,6 +26,7 @@ if hasattr(sys.stderr, "reconfigure"):
 import undetected_chromedriver as uc
 from selenium.common.exceptions import (
     NoSuchElementException,
+    StaleElementReferenceException,
     TimeoutException,
     WebDriverException,
 )
@@ -442,15 +443,20 @@ def click_recaptcha_checkbox(driver, debug=False):
 
 
 def wait_for_recaptcha_solved(driver, timeout_sec, poll_sec=0.5):
-    """Poll until any reCAPTCHA response token is filled in (i.e. solved).
+    """Poll until the reCAPTCHA is solved or the login already went through.
 
     Replaces "press ENTER when done": the script continues the moment the
-    checkbox turns green. Returns False on timeout.
+    checkbox turns green. IndieGala submits the form itself once the CAPTCHA
+    passes and navigates away, taking the token textarea with it, so leaving
+    /login (or a profile link appearing) also counts as done.
+    Returns False on timeout.
     """
     script = (
         "return Array.from(document.querySelectorAll("
         "'textarea[name=\"g-recaptcha-response\"]'))"
-        ".some(t => t.value.length > 0);"
+        ".some(t => t.value.length > 0)"
+        " || !location.pathname.startsWith('/login')"
+        " || !!document.querySelector('a[href=\"/profile\"]');"
     )
     for _ in range(int(timeout_sec / poll_sec)):
         try:
@@ -460,6 +466,153 @@ def wait_for_recaptcha_solved(driver, timeout_sec, poll_sec=0.5):
             pass
         time.sleep(poll_sec)
     return False
+
+
+def first_clickable(selectors, debug=False, label="Found element"):
+    """WebDriverWait condition: the first selector (in order) with a clickable match.
+
+    Lets one wait cover a list of fallback selectors instead of spending the
+    full timeout on each selector that doesn't match.
+    """
+
+    def condition(driver):
+        for locator in selectors:
+            try:
+                element = EC.element_to_be_clickable(locator)(driver)
+            except (NoSuchElementException, StaleElementReferenceException):
+                # No match (yet) for this selector. Anything else (dead session,
+                # closed window) must propagate, not read as "no button".
+                continue
+            if element:
+                if debug:
+                    print(f"{label} using selector: {locator[1]}")
+                return element
+        return False
+
+    return condition
+
+
+# The site's own user-data call; the homepage only builds the wheel popup when
+# fortune_wheel_status == "available" (and skips auto-open if the fwhide cookie
+# is set). Anything else ("unavailable") means today's spin is used up.
+_WHEEL_STATUS_JS = """
+const done = arguments[arguments.length - 1];
+// Same request the site's getUserData() makes (POST + CSRF from cookie).
+const csrf = (document.cookie.match(/(?:^|; )csrftoken=([^;]*)/) || [])[1] || '';
+const load = typeof getUserData === 'function'
+  ? getUserData()
+  : fetch('/ajax/user/get-data', {
+      method: 'POST', cache: 'no-cache', credentials: 'same-origin',
+      headers: {'Content-Type': 'application/json',
+                'X-CSRF-Token': csrf, 'X-CSRFToken': csrf},
+    }).then(r => (r.ok ? r.json() : {}));
+Promise.resolve(load)
+  .then(u => done(u && u.user_is_logged ? (u.fortune_wheel_status || null) : null))
+  .catch(() => done(null));
+"""
+
+
+def get_wheel_status(driver):
+    """Return IndieGala's fortune_wheel_status ("available", "unavailable", ...)
+    for the logged-in user, or None if it couldn't be determined."""
+    try:
+        driver.set_script_timeout(10)
+        status = driver.execute_async_script(_WHEEL_STATUS_JS)
+    except WebDriverException:
+        return None
+    return status if isinstance(status, str) else None
+
+
+def report_no_spin_button(driver, debug=False):
+    """No spin button found: only call it "already spun" with evidence from the site."""
+    status = get_wheel_status(driver)
+    if status is not None and status != "available":
+        print_banner(
+            "ALREADY SPUN",
+            f"Wheel status is '{status}' — you've already spun today.",
+        )
+        log_prize("already_spun", None, debug=debug)
+        return EXIT_OK
+    driver.save_screenshot("debug_no_spin_button.png")
+    if status == "available":
+        detail = "The wheel is available but no spin button appeared."
+    else:
+        detail = "No spin button found and the wheel status couldn't be read."
+    print_banner(
+        "SPIN NOT CONFIRMED",
+        f"{detail} Screenshot saved to debug_no_spin_button.png",
+    )
+    log_prize("no_button", None, debug=debug)
+    return EXIT_ERROR
+
+
+def _pid_alive(pid):
+    """True if a process with this pid is still running (no psutil needed)."""
+    if os.name == "nt":
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        # Chrome is our child (use_subprocess=True): an exited-but-unreaped child
+        # still answers kill(pid, 0), so reap it first.
+        reaped, _ = os.waitpid(pid, os.WNOHANG)
+        if reaped == pid:
+            return False
+    except ChildProcessError:
+        pass  # not our child; fall back to the signal probe
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def close_browser_gracefully(driver, timeout_sec=10, debug=False):
+    """Close every window and let Chrome exit on its own before driver.quit().
+
+    undetected_chromedriver's quit() hard-kills the browser (TerminateProcess on
+    Windows), so cookies Chrome hasn't flushed to disk yet are lost. Chrome only
+    flushes about every 30s, so a fast login run never saved its session and the
+    next headless run hit the CAPTCHA again. A normal shutdown flushes them.
+    """
+    pid = getattr(driver, "browser_pid", None)
+    try:
+        # CDP Browser.close = normal Chrome shutdown (flushes cookies, ~0.3s).
+        # The connection drops as Chrome exits, so an error here is expected.
+        driver.execute_cdp_cmd("Browser.close", {})
+    except WebDriverException:
+        pass
+    except Exception:  # noqa: BLE001 — fall back to closing windows
+        # Runs from a finally: block, so it must never raise (a urllib3
+        # connection error here would replace the run's real exit code).
+        try:
+            for handle in list(driver.window_handles):
+                driver.switch_to.window(handle)
+                driver.close()
+        except Exception:  # noqa: BLE001, S110 — best-effort cleanup
+            pass
+    if not isinstance(pid, int):
+        return
+    for _ in range(int(timeout_sec / 0.2)):
+        if not _pid_alive(pid):
+            if debug:
+                print("Browser closed cleanly (session saved)")
+            return
+        time.sleep(0.2)
+    if debug:
+        print("Browser did not exit in time; forcing quit")
 
 
 def is_first_run(user_data_dir):
@@ -1126,16 +1279,34 @@ def spin_wheel(headless=True, debug=False):
                 (By.XPATH, "//div[contains(@class, 'wheel')]//button"),
             ]
 
-            for selector_type, selector_value in selectors_to_try:
-                try:
-                    spin_button = wait.until(
-                        EC.element_to_be_clickable((selector_type, selector_value))
-                    )
+            # One wait polling every selector (in priority order). Waiting on each
+            # in turn cost 15s per miss, ~90s total when already spun today.
+            try:
+                spin_button = wait.until(
+                    first_clickable(selectors_to_try, debug, "Found spin button")
+                )
+            except TimeoutException:
+                spin_button = None
+                if get_wheel_status(driver) == "available":
+                    # Spin is due but the popup didn't show (slow render, or the
+                    # site's fwhide cookie suppressed auto-open): open it, retry.
                     if debug:
-                        print(f"Found spin button using selector: {selector_value}")
-                    break
-                except TimeoutException:
-                    continue
+                        print("Wheel available but popup not shown; opening it")
+                    try:
+                        driver.execute_script(
+                            "if (typeof popupTimePrizeOpen === 'function')"
+                            " popupTimePrizeOpen();"
+                        )
+                    except WebDriverException:
+                        pass
+                    try:
+                        spin_button = wait.until(
+                            first_clickable(
+                                selectors_to_try, debug, "Found spin button"
+                            )
+                        )
+                    except TimeoutException:
+                        pass
 
             if spin_button:
                 # Dismiss any popups that might be blocking the spin button
@@ -1160,19 +1331,14 @@ def spin_wheel(headless=True, debug=False):
                 )
 
                 # Re-locate spin button after dismissing popups to avoid stale element reference
-                spin_button = None
-                for selector_type, selector_value in selectors_to_try:
-                    try:
-                        spin_button = wait.until(
-                            EC.element_to_be_clickable((selector_type, selector_value))
+                try:
+                    spin_button = wait.until(
+                        first_clickable(
+                            selectors_to_try, debug, "Re-located spin button"
                         )
-                        if debug:
-                            print(
-                                f"Re-located spin button using selector: {selector_value}"
-                            )
-                        break
-                    except TimeoutException:
-                        continue
+                    )
+                except TimeoutException:
+                    spin_button = None
 
                 if not spin_button:
                     print("Could not re-locate spin button after dismissing popups.")
@@ -1202,20 +1368,10 @@ def spin_wheel(headless=True, debug=False):
                     log_prize("spun_unknown", None, debug=debug)
                 return EXIT_OK
             else:
-                print_banner(
-                    "ALREADY SPUN",
-                    "No spin button found — you may have already spun today.",
-                )
-                log_prize("already_spun", None, debug=debug)
-                return EXIT_OK
+                return report_no_spin_button(driver, debug=debug)
 
         except TimeoutException:
-            print_banner(
-                "ALREADY SPUN",
-                "Wheel popup did not appear — you may have already spun today.",
-            )
-            log_prize("already_spun", None, debug=debug)
-            return EXIT_OK
+            return report_no_spin_button(driver, debug=debug)
 
     except Exception as e:  # noqa: BLE001 — CLI boundary; report and exit
         print(f"ERROR: {e}")
@@ -1225,6 +1381,7 @@ def spin_wheel(headless=True, debug=False):
             traceback.print_exc()
         return EXIT_ERROR
     finally:
+        close_browser_gracefully(driver, debug=debug)
         driver.quit()
 
 

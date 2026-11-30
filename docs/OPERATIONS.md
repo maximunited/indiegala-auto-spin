@@ -23,7 +23,7 @@ One JSON object per line:
 | ----- | ---- | ----- |
 | `ts` | string | UTC ISO-8601 timestamp |
 | `date` | string | Local calendar date (`YYYY-MM-DD`) |
-| `status` | string | `won` \| `spun_unknown` \| `already_spun` |
+| `status` | string | `won` \| `spun_unknown` \| `already_spun` \| `no_button` |
 | `result` | string\|null | Prize text when `status=won` |
 
 Example:

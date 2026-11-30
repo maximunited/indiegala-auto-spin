@@ -607,6 +607,7 @@ class TestSpinNegatives:
         _creds(monkeypatch)
         monkeypatch.setenv("INDIEGALA_SESSION_DIR", str(tmp_path / "session"))
         _fast(monkeypatch)
+        monkeypatch.setattr(sw, "get_wheel_status", lambda d: "unavailable")
         driver = MagicMock()
         driver.find_element.return_value = MagicMock()
         with (
@@ -708,3 +709,198 @@ class TestRecaptchaHelpers:
         driver.execute_script.return_value = False
         assert sw.wait_for_recaptcha_solved(driver, 2, poll_sec=0.5) is False
         assert driver.execute_script.call_count == 4
+
+
+class TestCloseBrowserGracefully:
+    def test_sends_browser_close_then_waits_for_exit(self, monkeypatch):
+        monkeypatch.setattr(sw.time, "sleep", lambda s: None)
+        alive = iter([True, True, False])
+        monkeypatch.setattr(sw, "_pid_alive", lambda pid: next(alive))
+        driver = MagicMock()
+        driver.browser_pid = 1234
+        sw.close_browser_gracefully(driver)
+        driver.execute_cdp_cmd.assert_called_once_with("Browser.close", {})
+
+    def test_connection_drop_is_expected(self, monkeypatch):
+        monkeypatch.setattr(sw, "_pid_alive", lambda pid: False)
+        driver = MagicMock()
+        driver.browser_pid = 1234
+        driver.execute_cdp_cmd.side_effect = sw.WebDriverException("disconnected")
+        sw.close_browser_gracefully(driver)  # no raise
+        driver.close.assert_not_called()
+
+    def test_gives_up_after_timeout(self, monkeypatch):
+        monkeypatch.setattr(sw.time, "sleep", lambda s: None)
+        monkeypatch.setattr(sw, "_pid_alive", lambda pid: True)
+        driver = MagicMock()
+        driver.browser_pid = 1234
+        sw.close_browser_gracefully(driver, timeout_sec=1)  # returns, no hang
+
+    def test_never_raises_from_cleanup(self, monkeypatch):
+        monkeypatch.setattr(sw, "_pid_alive", lambda pid: False)
+        driver = MagicMock()
+        driver.browser_pid = 1234
+        driver.execute_cdp_cmd.side_effect = ConnectionResetError("gone")
+        type(driver).window_handles = property(
+            lambda self: (_ for _ in ()).throw(ConnectionResetError("gone"))
+        )
+        sw.close_browser_gracefully(driver)  # must not raise
+
+    def test_pid_alive_for_self_and_dead_pid(self):
+        import os
+
+        assert sw._pid_alive(os.getpid()) is True
+        assert sw._pid_alive(2**22 + 7) is False
+
+
+class TestFirstClickable:
+    def test_returns_first_matching_in_priority_order(self, monkeypatch):
+        btn = MagicMock()
+        calls = []
+
+        def fake_clickable(locator):
+            calls.append(locator[1])
+            if locator[1] == "b":
+                return lambda d: btn
+            if locator[1] == "a":
+                return lambda d: (_ for _ in ()).throw(sw.NoSuchElementException())
+            return lambda d: False
+
+        monkeypatch.setattr(sw.EC, "element_to_be_clickable", fake_clickable)
+        cond = sw.first_clickable([("css", "a"), ("css", "b"), ("css", "c")])
+        assert cond(MagicMock()) is btn
+        assert calls == ["a", "b"]
+
+    def test_none_match_returns_false(self, monkeypatch):
+        monkeypatch.setattr(
+            sw.EC, "element_to_be_clickable", lambda loc: lambda d: False
+        )
+        assert sw.first_clickable([("css", "a")])(MagicMock()) is False
+
+
+class TestFirstClickableErrors:
+    def test_session_failure_propagates(self, monkeypatch):
+        def dead(locator):
+            def check(d):
+                raise sw.WebDriverException("invalid session id")
+
+            return check
+
+        monkeypatch.setattr(sw.EC, "element_to_be_clickable", dead)
+        with pytest.raises(sw.WebDriverException):
+            sw.first_clickable([("css", "a")])(MagicMock())
+
+    def test_stale_element_tries_next_selector(self, monkeypatch):
+        btn = MagicMock()
+
+        def fake(locator):
+            if locator[1] == "a":
+
+                def stale(d):
+                    raise sw.StaleElementReferenceException()
+
+                return stale
+            return lambda d: btn
+
+        monkeypatch.setattr(sw.EC, "element_to_be_clickable", fake)
+        assert sw.first_clickable([("css", "a"), ("css", "b")])(MagicMock()) is btn
+
+
+class TestWheelStatus:
+    def test_reads_status_string(self):
+        driver = MagicMock()
+        driver.execute_async_script.return_value = "unavailable"
+        assert sw.get_wheel_status(driver) == "unavailable"
+
+    def test_non_string_or_error_is_none(self):
+        driver = MagicMock()
+        driver.execute_async_script.return_value = None
+        assert sw.get_wheel_status(driver) is None
+        driver.execute_async_script.side_effect = sw.WebDriverException("x")
+        assert sw.get_wheel_status(driver) is None
+
+
+class TestReportNoSpinButton:
+    @pytest.fixture(autouse=True)
+    def _session(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("INDIEGALA_SESSION_DIR", str(tmp_path / "session"))
+        self.log = tmp_path / "session" / "prizes.jsonl"
+
+    def _status(self):
+        return json.loads(self.log.read_text(encoding="utf-8"))["status"]
+
+    def test_unavailable_is_already_spun(self, monkeypatch):
+        monkeypatch.setattr(sw, "get_wheel_status", lambda d: "unavailable")
+        assert sw.report_no_spin_button(MagicMock()) == sw.EXIT_OK
+        assert self._status() == "already_spun"
+
+    @pytest.mark.parametrize("status", ["available", None])
+    def test_available_or_unknown_is_error_not_already_spun(self, monkeypatch, status):
+        monkeypatch.setattr(sw, "get_wheel_status", lambda d: status)
+        driver = MagicMock()
+        assert sw.report_no_spin_button(driver) == sw.EXIT_ERROR
+        assert self._status() == "no_button"
+        driver.save_screenshot.assert_called_once()
+
+
+class TestAvailableWheelRetry:
+    def test_opens_popup_and_spins_when_status_available(self, monkeypatch, tmp_path):
+        _creds(monkeypatch)
+        monkeypatch.setenv("INDIEGALA_SESSION_DIR", str(tmp_path / "session"))
+        _fast(monkeypatch)
+        monkeypatch.setattr(sw, "try_dismiss", lambda *a, **k: False)
+        monkeypatch.setattr(sw, "get_wheel_status", lambda d: "available")
+        driver = MagicMock()
+        driver.find_element.return_value = MagicMock()  # logged in
+        spin_btn = MagicMock()
+        with (
+            patch.object(sw.uc, "Chrome", return_value=driver),
+            patch.object(sw, "WebDriverWait") as wait_cls,
+            patch.object(sw, "_wait_for_result", return_value="10 GalaSilver"),
+        ):
+            # first poll times out, retry after opening the popup finds the button
+            wait_cls.return_value.until.side_effect = [
+                sw.TimeoutException(),
+                spin_btn,
+                spin_btn,
+            ]
+            code = sw.spin_wheel(headless=True)
+        assert code == sw.EXIT_OK
+        opened = [
+            c
+            for c in driver.execute_script.call_args_list
+            if "popupTimePrizeOpen" in str(c)
+        ]
+        assert opened
+
+
+class TestPidAlivePosix:
+    def test_reaped_child_is_dead(self, monkeypatch):
+        monkeypatch.setattr(sw.os, "name", "posix")
+        monkeypatch.setattr(sw.os, "WNOHANG", 1, raising=False)
+        monkeypatch.setattr(sw.os, "waitpid", lambda pid, f: (pid, 0), raising=False)
+        monkeypatch.setattr(
+            sw.os, "kill", lambda *a: pytest.fail("kill probe must not run")
+        )
+        assert sw._pid_alive(4321) is False
+
+    def test_running_child_falls_through_to_kill_probe(self, monkeypatch):
+        monkeypatch.setattr(sw.os, "name", "posix")
+        monkeypatch.setattr(sw.os, "WNOHANG", 1, raising=False)
+        monkeypatch.setattr(sw.os, "waitpid", lambda pid, f: (0, 0), raising=False)
+        monkeypatch.setattr(sw.os, "kill", lambda *a: None)
+        assert sw._pid_alive(4321) is True
+
+    def test_non_child_uses_kill_probe(self, monkeypatch):
+        monkeypatch.setattr(sw.os, "name", "posix")
+        monkeypatch.setattr(sw.os, "WNOHANG", 1, raising=False)
+
+        def not_child(pid, f):
+            raise ChildProcessError()
+
+        def gone(*a):
+            raise ProcessLookupError()
+
+        monkeypatch.setattr(sw.os, "waitpid", not_child, raising=False)
+        monkeypatch.setattr(sw.os, "kill", gone)
+        assert sw._pid_alive(4321) is False
