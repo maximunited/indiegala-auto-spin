@@ -127,6 +127,8 @@ crontab -e
 
 ### CAPTCHA required on every run
 - The browser session might not be saving properly
+- The script shuts Chrome down cleanly so cookies are flushed to disk; if a run is
+  killed hard (e.g. closing the terminal window), the login may not be saved
 - Check permissions on `~/.indiegala-session`
 - Delete `~/.indiegala-session` and run again to redo first-time setup
 

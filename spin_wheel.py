@@ -442,15 +442,20 @@ def click_recaptcha_checkbox(driver, debug=False):
 
 
 def wait_for_recaptcha_solved(driver, timeout_sec, poll_sec=0.5):
-    """Poll until any reCAPTCHA response token is filled in (i.e. solved).
+    """Poll until the reCAPTCHA is solved or the login already went through.
 
     Replaces "press ENTER when done": the script continues the moment the
-    checkbox turns green. Returns False on timeout.
+    checkbox turns green. IndieGala submits the form itself once the CAPTCHA
+    passes and navigates away, taking the token textarea with it, so leaving
+    /login (or a profile link appearing) also counts as done.
+    Returns False on timeout.
     """
     script = (
         "return Array.from(document.querySelectorAll("
         "'textarea[name=\"g-recaptcha-response\"]'))"
-        ".some(t => t.value.length > 0);"
+        ".some(t => t.value.length > 0)"
+        " || !location.pathname.startsWith('/login')"
+        " || !!document.querySelector('a[href=\"/profile\"]');"
     )
     for _ in range(int(timeout_sec / poll_sec)):
         try:
@@ -460,6 +465,89 @@ def wait_for_recaptcha_solved(driver, timeout_sec, poll_sec=0.5):
             pass
         time.sleep(poll_sec)
     return False
+
+
+def first_clickable(selectors, debug=False, label="Found element"):
+    """WebDriverWait condition: the first selector (in order) with a clickable match.
+
+    Lets one wait cover a list of fallback selectors instead of spending the
+    full timeout on each selector that doesn't match.
+    """
+
+    def condition(driver):
+        for locator in selectors:
+            try:
+                element = EC.element_to_be_clickable(locator)(driver)
+            except WebDriverException:
+                continue
+            if element:
+                if debug:
+                    print(f"{label} using selector: {locator[1]}")
+                return element
+        return False
+
+    return condition
+
+
+def _pid_alive(pid):
+    """True if a process with this pid is still running (no psutil needed)."""
+    if os.name == "nt":
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def close_browser_gracefully(driver, timeout_sec=10, debug=False):
+    """Close every window and let Chrome exit on its own before driver.quit().
+
+    undetected_chromedriver's quit() hard-kills the browser (TerminateProcess on
+    Windows), so cookies Chrome hasn't flushed to disk yet are lost. Chrome only
+    flushes about every 30s, so a fast login run never saved its session and the
+    next headless run hit the CAPTCHA again. A normal shutdown flushes them.
+    """
+    pid = getattr(driver, "browser_pid", None)
+    try:
+        # CDP Browser.close = normal Chrome shutdown (flushes cookies, ~0.3s).
+        # The connection drops as Chrome exits, so an error here is expected.
+        driver.execute_cdp_cmd("Browser.close", {})
+    except WebDriverException:
+        pass
+    except Exception:  # noqa: BLE001 — fall back to closing windows
+        # Runs from a finally: block, so it must never raise (a urllib3
+        # connection error here would replace the run's real exit code).
+        try:
+            for handle in list(driver.window_handles):
+                driver.switch_to.window(handle)
+                driver.close()
+        except Exception:  # noqa: BLE001, S110 — best-effort cleanup
+            pass
+    if not isinstance(pid, int):
+        return
+    for _ in range(int(timeout_sec / 0.2)):
+        if not _pid_alive(pid):
+            if debug:
+                print("Browser closed cleanly (session saved)")
+            return
+        time.sleep(0.2)
+    if debug:
+        print("Browser did not exit in time; forcing quit")
 
 
 def is_first_run(user_data_dir):
@@ -1126,16 +1214,14 @@ def spin_wheel(headless=True, debug=False):
                 (By.XPATH, "//div[contains(@class, 'wheel')]//button"),
             ]
 
-            for selector_type, selector_value in selectors_to_try:
-                try:
-                    spin_button = wait.until(
-                        EC.element_to_be_clickable((selector_type, selector_value))
-                    )
-                    if debug:
-                        print(f"Found spin button using selector: {selector_value}")
-                    break
-                except TimeoutException:
-                    continue
+            # One wait polling every selector (in priority order). Waiting on each
+            # in turn cost 15s per miss, ~90s total when already spun today.
+            try:
+                spin_button = wait.until(
+                    first_clickable(selectors_to_try, debug, "Found spin button")
+                )
+            except TimeoutException:
+                spin_button = None
 
             if spin_button:
                 # Dismiss any popups that might be blocking the spin button
@@ -1160,19 +1246,14 @@ def spin_wheel(headless=True, debug=False):
                 )
 
                 # Re-locate spin button after dismissing popups to avoid stale element reference
-                spin_button = None
-                for selector_type, selector_value in selectors_to_try:
-                    try:
-                        spin_button = wait.until(
-                            EC.element_to_be_clickable((selector_type, selector_value))
+                try:
+                    spin_button = wait.until(
+                        first_clickable(
+                            selectors_to_try, debug, "Re-located spin button"
                         )
-                        if debug:
-                            print(
-                                f"Re-located spin button using selector: {selector_value}"
-                            )
-                        break
-                    except TimeoutException:
-                        continue
+                    )
+                except TimeoutException:
+                    spin_button = None
 
                 if not spin_button:
                     print("Could not re-locate spin button after dismissing popups.")
@@ -1225,6 +1306,7 @@ def spin_wheel(headless=True, debug=False):
             traceback.print_exc()
         return EXIT_ERROR
     finally:
+        close_browser_gracefully(driver, debug=debug)
         driver.quit()
 
 

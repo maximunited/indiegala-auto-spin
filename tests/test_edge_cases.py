@@ -708,3 +708,70 @@ class TestRecaptchaHelpers:
         driver.execute_script.return_value = False
         assert sw.wait_for_recaptcha_solved(driver, 2, poll_sec=0.5) is False
         assert driver.execute_script.call_count == 4
+
+
+class TestCloseBrowserGracefully:
+    def test_sends_browser_close_then_waits_for_exit(self, monkeypatch):
+        monkeypatch.setattr(sw.time, "sleep", lambda s: None)
+        alive = iter([True, True, False])
+        monkeypatch.setattr(sw, "_pid_alive", lambda pid: next(alive))
+        driver = MagicMock()
+        driver.browser_pid = 1234
+        sw.close_browser_gracefully(driver)
+        driver.execute_cdp_cmd.assert_called_once_with("Browser.close", {})
+
+    def test_connection_drop_is_expected(self, monkeypatch):
+        monkeypatch.setattr(sw, "_pid_alive", lambda pid: False)
+        driver = MagicMock()
+        driver.browser_pid = 1234
+        driver.execute_cdp_cmd.side_effect = sw.WebDriverException("disconnected")
+        sw.close_browser_gracefully(driver)  # no raise
+        driver.close.assert_not_called()
+
+    def test_gives_up_after_timeout(self, monkeypatch):
+        monkeypatch.setattr(sw.time, "sleep", lambda s: None)
+        monkeypatch.setattr(sw, "_pid_alive", lambda pid: True)
+        driver = MagicMock()
+        driver.browser_pid = 1234
+        sw.close_browser_gracefully(driver, timeout_sec=1)  # returns, no hang
+
+    def test_never_raises_from_cleanup(self, monkeypatch):
+        monkeypatch.setattr(sw, "_pid_alive", lambda pid: False)
+        driver = MagicMock()
+        driver.browser_pid = 1234
+        driver.execute_cdp_cmd.side_effect = ConnectionResetError("gone")
+        type(driver).window_handles = property(
+            lambda self: (_ for _ in ()).throw(ConnectionResetError("gone"))
+        )
+        sw.close_browser_gracefully(driver)  # must not raise
+
+    def test_pid_alive_for_self_and_dead_pid(self):
+        import os
+
+        assert sw._pid_alive(os.getpid()) is True
+        assert sw._pid_alive(2**22 + 7) is False
+
+
+class TestFirstClickable:
+    def test_returns_first_matching_in_priority_order(self, monkeypatch):
+        btn = MagicMock()
+        calls = []
+
+        def fake_clickable(locator):
+            calls.append(locator[1])
+            if locator[1] == "b":
+                return lambda d: btn
+            if locator[1] == "a":
+                return lambda d: (_ for _ in ()).throw(sw.NoSuchElementException())
+            return lambda d: False
+
+        monkeypatch.setattr(sw.EC, "element_to_be_clickable", fake_clickable)
+        cond = sw.first_clickable([("css", "a"), ("css", "b"), ("css", "c")])
+        assert cond(MagicMock()) is btn
+        assert calls == ["a", "b"]
+
+    def test_none_match_returns_false(self, monkeypatch):
+        monkeypatch.setattr(
+            sw.EC, "element_to_be_clickable", lambda loc: lambda d: False
+        )
+        assert sw.first_clickable([("css", "a")])(MagicMock()) is False
