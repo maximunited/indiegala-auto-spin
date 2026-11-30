@@ -460,6 +460,8 @@ class TestSpinWheelFlow:
         monkeypatch.setenv("INDIEGALA_SESSION_DIR", str(tmp_path / "session"))
         monkeypatch.setattr(sw, "random_delay", lambda *a, **k: None)
         monkeypatch.setattr(sw, "get_chrome_major_version", lambda: 99)
+        # Site confirms the spin is used up (affirmative already-spun evidence).
+        monkeypatch.setattr(sw, "get_wheel_status", lambda d: "unavailable")
 
         driver = self._chrome_mock()
 

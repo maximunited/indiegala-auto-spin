@@ -137,8 +137,13 @@ crontab -e
 - The error prints the exact session dir to delete
 - Re-run with `--reset-session` (no prompt) — it wipes that dir and opens the browser visibly
 
-### "Wheel popup did not appear"
-- You may have already spun the wheel today (once per 24 hours)
+### "ALREADY SPUN" vs "SPIN NOT CONFIRMED"
+- **ALREADY SPUN** is only reported when IndieGala itself says the wheel is not
+  available (`fortune_wheel_status` from the site's user data) — once per 24 hours
+- If the site says a spin is available but the popup didn't show (e.g. you
+  dismissed it before), the script opens the wheel itself and retries
+- **SPIN NOT CONFIRMED** (exit code `1`) means no spin button was found and the
+  site didn't confirm it was already used; see `debug_no_spin_button.png`
 - Run with `--visible --debug` to inspect the page
 
 ### Login fails with correct credentials
@@ -177,7 +182,7 @@ Each run appends one line to `~/.indiegala-session/prizes.jsonl` (or `$INDIEGALA
 {"ts":"2026-08-12T22:00:00+00:00","date":"2026-08-13","status":"won","result":"50 Galagems"}
 ```
 
-`status` is one of: `won`, `spun_unknown`, `already_spun`.
+`status` is one of: `won`, `spun_unknown`, `already_spun`, `no_button`.
 
 ## Failure Notifications
 
