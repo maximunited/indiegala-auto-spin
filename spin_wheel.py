@@ -17,6 +17,7 @@ import urllib.error
 import urllib.request
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import urlparse
 
 # Ensure UTF-8 output on Windows terminals (handles emoji in print statements)
 if hasattr(sys.stdout, "reconfigure"):
@@ -615,6 +616,23 @@ def close_browser_gracefully(driver, timeout_sec=10, debug=False):
         print("Browser did not exit in time; forcing quit")
 
 
+INDIEGALA_HOSTS = {"www.indiegala.com", "indiegala.com"}
+
+
+def has_profile_link(driver, timeout=5.0, interval=0.25):
+    """Poll for the logged-in header's profile link for up to ``timeout`` seconds."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            driver.find_element(By.CSS_SELECTOR, 'a[href="/profile"]')
+            return True
+        except NoSuchElementException:
+            pass
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(interval)
+
+
 def is_first_run(user_data_dir):
     """Return True if no Chrome session cookies exist yet (never logged in).
     Chrome 96+ stores cookies in Default/Network/Cookies, not Default/Cookies."""
@@ -896,14 +914,13 @@ def spin_wheel(headless=True, debug=False):
             driver.get("https://www.indiegala.com/")
             random_delay(1, 2)  # Human-like delay
 
-        # Check if we're already logged in
-        try:
-            driver.find_element(By.CSS_SELECTOR, 'a[href="/profile"]')
-            logged_in = True
-            if debug:
-                print("Already logged in!")
-        except NoSuchElementException:
-            logged_in = False
+        # Check if we're already logged in. The header renders after page load,
+        # so poll briefly rather than checking once (a single early check missed
+        # a valid session and sent us to /login).
+        # A fresh profile hasn't loaded a page, so one instant check is enough.
+        logged_in = has_profile_link(driver, timeout=0 if fresh_session else 5)
+        if logged_in and debug:
+            print("Already logged in!")
 
         if not logged_in:
             if debug:
@@ -916,6 +933,27 @@ def spin_wheel(headless=True, debug=False):
                 driver.get("https://www.indiegala.com/login")
                 random_delay(0.5, 1)
 
+                # A valid session is redirected away from /login (e.g. to /library).
+                # Only trust that if we're still on IndieGala and the logged-in
+                # header shows up; anything else falls through to the login form.
+                url = driver.current_url
+                if (
+                    "/login" not in url
+                    and urlparse(url).hostname in INDIEGALA_HOSTS
+                    and has_profile_link(driver, timeout=5)
+                ):
+                    logged_in = True
+                    if debug:
+                        print(f"Login page redirected to {url} - already logged in")
+
+            except Exception as e:  # noqa: BLE001 — login boundary; screenshot and return
+                driver.save_screenshot("debug_exception.png")
+                print(f"ERROR during login: {e}")
+                print("Screenshot saved to debug_exception.png")
+                return EXIT_ERROR
+
+        if not logged_in:
+            try:
                 # Dismiss any popups quickly; only sleep if something was actually dismissed
                 cookie_dismissed = try_dismiss(
                     driver,

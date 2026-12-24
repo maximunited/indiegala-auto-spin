@@ -347,9 +347,13 @@ class TestWindowsToastEdge:
 # ---------------------------------------------------------------------------
 
 
+LOGIN_URL = "https://www.indiegala.com/login"
+
+
 class TestLoginNegatives:
     def _not_logged_in_driver(self):
         driver = MagicMock()
+        driver.current_url = LOGIN_URL  # still on the login page
 
         def find_element(by, sel):
             # profile check
@@ -359,6 +363,65 @@ class TestLoginNegatives:
 
         driver.find_element.side_effect = find_element
         return driver
+
+    def test_login_redirect_means_already_logged_in(
+        self, monkeypatch, tmp_path, capsys
+    ):
+        """A valid session is bounced off /login; don't hunt for the email field."""
+        _creds(monkeypatch)
+        monkeypatch.setenv("INDIEGALA_SESSION_DIR", str(tmp_path / "session"))
+        _fast(monkeypatch)
+        monkeypatch.setattr(sw, "try_dismiss", lambda *a, **k: False)
+        # Startup check misses the profile link; it shows only after the redirect.
+        checks = iter([False, True])
+        monkeypatch.setattr(sw, "has_profile_link", lambda *a, **k: next(checks))
+        driver = MagicMock()
+        driver.current_url = "https://www.indiegala.com/library"
+        spin_btn = MagicMock()
+        with (
+            patch.object(sw.uc, "Chrome", return_value=driver),
+            patch.object(sw, "WebDriverWait") as wait_cls,
+            patch.object(sw, "_wait_for_result", return_value=None),
+        ):
+            wait_cls.return_value.until.return_value = spin_btn
+            code = sw.spin_wheel(headless=True)
+        assert code == sw.EXIT_OK
+        assert "email field" not in capsys.readouterr().out
+        shots = [c.args[0] for c in driver.save_screenshot.call_args_list]
+        assert "debug_no_email_field.png" not in shots
+        driver.get.assert_any_call(LOGIN_URL)
+
+    @pytest.mark.parametrize(
+        ("url", "profile_after_redirect"),
+        [
+            # Left IndieGala: rejected by the host guard even with a profile link.
+            ("https://evil.example.com/library", True),
+            # Still on IndieGala but no profile link: rejected by the profile check.
+            ("https://www.indiegala.com/", False),
+        ],
+    )
+    def test_untrusted_redirect_still_logs_in(
+        self, monkeypatch, tmp_path, capsys, url, profile_after_redirect
+    ):
+        """Leaving /login alone doesn't prove a session; fall through to the form."""
+        _creds(monkeypatch)
+        monkeypatch.setenv("INDIEGALA_SESSION_DIR", str(tmp_path / "session"))
+        _fast(monkeypatch)
+        monkeypatch.setattr(sw, "try_dismiss", lambda *a, **k: False)
+        checks = iter([False, profile_after_redirect])
+        monkeypatch.setattr(
+            sw, "has_profile_link", lambda *a, **k: next(checks, profile_after_redirect)
+        )
+        driver = self._not_logged_in_driver()
+        driver.current_url = url
+        with (
+            patch.object(sw.uc, "Chrome", return_value=driver),
+            patch.object(sw, "WebDriverWait") as wait_cls,
+        ):
+            wait_cls.return_value.until.side_effect = sw.TimeoutException()
+            code = sw.spin_wheel(headless=True)
+        assert code == sw.EXIT_ERROR
+        assert "email field" in capsys.readouterr().out
 
     def test_missing_email_field(self, monkeypatch, tmp_path, capsys):
         _creds(monkeypatch)
@@ -405,6 +468,7 @@ class TestLoginNegatives:
         monkeypatch.setattr(sw, "human_type", lambda *a, **k: None)
 
         driver = MagicMock()
+        driver.current_url = LOGIN_URL  # still on the login page
         email_el = MagicMock()
         email_el.is_displayed.return_value = True
         password_el = MagicMock()
@@ -452,6 +516,7 @@ class TestLoginNegatives:
         monkeypatch.setattr(sw.time, "sleep", fake_sleep)
 
         driver = MagicMock()
+        driver.current_url = LOGIN_URL  # still on the login page
         email_el = MagicMock()
         email_el.is_displayed.return_value = True
         password_el = MagicMock()
@@ -493,6 +558,7 @@ class TestLoginNegatives:
         monkeypatch.setattr(sw, "human_type", lambda *a, **k: None)
 
         driver = MagicMock()
+        driver.current_url = LOGIN_URL  # still on the login page
         email_el = MagicMock()
         email_el.is_displayed.return_value = True
         password_el = MagicMock()
@@ -904,3 +970,22 @@ class TestPidAlivePosix:
         monkeypatch.setattr(sw.os, "waitpid", not_child, raising=False)
         monkeypatch.setattr(sw.os, "kill", gone)
         assert sw._pid_alive(4321) is False
+
+
+class TestHasProfileLink:
+    def test_found_after_header_renders(self, monkeypatch):
+        monkeypatch.setattr(sw.time, "sleep", lambda *_: None)
+        driver = MagicMock()
+        driver.find_element.side_effect = [
+            sw.NoSuchElementException(),
+            sw.NoSuchElementException(),
+            MagicMock(),
+        ]
+        assert sw.has_profile_link(driver, timeout=60) is True
+        assert driver.find_element.call_count == 3
+
+    def test_times_out(self, monkeypatch):
+        monkeypatch.setattr(sw.time, "sleep", lambda *_: None)
+        driver = MagicMock()
+        driver.find_element.side_effect = sw.NoSuchElementException()
+        assert sw.has_profile_link(driver, timeout=0) is False
