@@ -615,6 +615,20 @@ def close_browser_gracefully(driver, timeout_sec=10, debug=False):
         print("Browser did not exit in time; forcing quit")
 
 
+def has_profile_link(driver, timeout=5.0, interval=0.25):
+    """Poll for the logged-in header's profile link for up to ``timeout`` seconds."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            driver.find_element(By.CSS_SELECTOR, 'a[href="/profile"]')
+            return True
+        except NoSuchElementException:
+            pass
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(interval)
+
+
 def is_first_run(user_data_dir):
     """Return True if no Chrome session cookies exist yet (never logged in).
     Chrome 96+ stores cookies in Default/Network/Cookies, not Default/Cookies."""
@@ -896,14 +910,12 @@ def spin_wheel(headless=True, debug=False):
             driver.get("https://www.indiegala.com/")
             random_delay(1, 2)  # Human-like delay
 
-        # Check if we're already logged in
-        try:
-            driver.find_element(By.CSS_SELECTOR, 'a[href="/profile"]')
-            logged_in = True
-            if debug:
-                print("Already logged in!")
-        except NoSuchElementException:
-            logged_in = False
+        # Check if we're already logged in. The header renders after page load,
+        # so poll briefly rather than checking once (a single early check missed
+        # a valid session and sent us to /login).
+        logged_in = (not fresh_session) and has_profile_link(driver, timeout=5)
+        if logged_in and debug:
+            print("Already logged in!")
 
         if not logged_in:
             if debug:
@@ -916,6 +928,22 @@ def spin_wheel(headless=True, debug=False):
                 driver.get("https://www.indiegala.com/login")
                 random_delay(0.5, 1)
 
+            except Exception as e:  # noqa: BLE001 — login boundary; screenshot and return
+                driver.save_screenshot("debug_exception.png")
+                print(f"ERROR during login: {e}")
+                print("Screenshot saved to debug_exception.png")
+                return EXIT_ERROR
+
+            # A valid session is redirected away from /login (e.g. to /library).
+            if "/login" not in driver.current_url:
+                logged_in = True
+                if debug:
+                    print(
+                        f"Login page redirected to {driver.current_url} - already logged in"
+                    )
+
+        if not logged_in:
+            try:
                 # Dismiss any popups quickly; only sleep if something was actually dismissed
                 cookie_dismissed = try_dismiss(
                     driver,
