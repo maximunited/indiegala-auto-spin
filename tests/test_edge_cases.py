@@ -372,9 +372,11 @@ class TestLoginNegatives:
         monkeypatch.setenv("INDIEGALA_SESSION_DIR", str(tmp_path / "session"))
         _fast(monkeypatch)
         monkeypatch.setattr(sw, "try_dismiss", lambda *a, **k: False)
+        # Startup check misses the profile link; it shows only after the redirect.
+        checks = iter([False, True])
+        monkeypatch.setattr(sw, "has_profile_link", lambda *a, **k: next(checks))
         driver = MagicMock()
         driver.current_url = "https://www.indiegala.com/library"
-        driver.find_element.return_value = MagicMock()  # profile link present
         spin_btn = MagicMock()
         with (
             patch.object(sw.uc, "Chrome", return_value=driver),
@@ -387,21 +389,29 @@ class TestLoginNegatives:
         assert "email field" not in capsys.readouterr().out
         shots = [c.args[0] for c in driver.save_screenshot.call_args_list]
         assert "debug_no_email_field.png" not in shots
+        driver.get.assert_any_call(LOGIN_URL)
 
     @pytest.mark.parametrize(
-        "url",
+        ("url", "profile_after_redirect"),
         [
-            "https://evil.example.com/library",  # left IndieGala
-            "https://www.indiegala.com/",  # no profile link → not logged in
+            # Left IndieGala: rejected by the host guard even with a profile link.
+            ("https://evil.example.com/library", True),
+            # Still on IndieGala but no profile link: rejected by the profile check.
+            ("https://www.indiegala.com/", False),
         ],
     )
-    def test_untrusted_redirect_still_logs_in(self, monkeypatch, tmp_path, capsys, url):
+    def test_untrusted_redirect_still_logs_in(
+        self, monkeypatch, tmp_path, capsys, url, profile_after_redirect
+    ):
         """Leaving /login alone doesn't prove a session; fall through to the form."""
         _creds(monkeypatch)
         monkeypatch.setenv("INDIEGALA_SESSION_DIR", str(tmp_path / "session"))
         _fast(monkeypatch)
         monkeypatch.setattr(sw, "try_dismiss", lambda *a, **k: False)
-        monkeypatch.setattr(sw, "has_profile_link", lambda *a, **k: False)
+        checks = iter([False, profile_after_redirect])
+        monkeypatch.setattr(
+            sw, "has_profile_link", lambda *a, **k: next(checks, profile_after_redirect)
+        )
         driver = self._not_logged_in_driver()
         driver.current_url = url
         with (
